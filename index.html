@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>是男人就下100层</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #14101f; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #wrap { position: relative; width: min(100vw, calc(100dvh * 9 / 16)); aspect-ratio: 9 / 16; max-height: 100dvh; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<script>
+"use strict";
+var W = 450, H = 800;
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+function fitCanvas() {
+  var r = canvas.getBoundingClientRect();
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
+}
+window.addEventListener("resize", fitCanvas);
+
+/* ---------- records persistence (replaced per build) ---------- */
+var Store = {
+  data: { bestFloor: 0, bestScore: 0, games: 0, wins: 0, recent: [] },
+  apply: function (s) {
+    if (!s || typeof s !== "object") return;
+    if (typeof s.bestFloor === "number") Store.data.bestFloor = s.bestFloor;
+    if (typeof s.bestScore === "number") Store.data.bestScore = s.bestScore;
+    if (typeof s.games === "number") Store.data.games = s.games;
+    if (typeof s.wins === "number") Store.data.wins = s.wins;
+    if (Array.isArray(s.recent)) Store.data.recent = s.recent.slice(0, 20);
+  },
+  load: function () { try{ if(window.hatchWidget&&window.hatchWidget.getState){ var s=window.hatchWidget.getState(Store.data); if(s&&typeof s.then==='function') s.then(function(v){Store.apply(v);}); else Store.apply(s);} }catch(e){} },
+  save: function () { try{ if(window.hatchWidget&&window.hatchWidget.setState) window.hatchWidget.setState(Store.data); }catch(e){} }
+};
+Store.load();
+
+/* ---------- audio (synthesized) ---------- */
+var AudioSys = {
+  ctx: null, muted: false,
+  ensure: function () {
+    if (!AudioSys.ctx) {
+      try { AudioSys.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+    }
+    if (AudioSys.ctx && AudioSys.ctx.state === "suspended") AudioSys.ctx.resume();
+  },
+  tone: function (f0, f1, dur, type, vol, delay) {
+    if (AudioSys.muted) return;
+    AudioSys.ensure();
+    if (!AudioSys.ctx) return;
+    var t = AudioSys.ctx.currentTime + (delay || 0);
+    var o = AudioSys.ctx.createOscillator(), g = AudioSys.ctx.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(f1, 1), t + dur);
+    g.gain.setValueAtTime(vol || 0.12, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(AudioSys.ctx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  land: function () { AudioSys.tone(180, 90, 0.09, "triangle", 0.10); },
+  spring: function () { AudioSys.tone(300, 980, 0.22, "sine", 0.14); },
+  hurt: function () { AudioSys.tone(220, 70, 0.25, "sawtooth", 0.10); },
+  heal: function () { AudioSys.tone(660, 990, 0.12, "sine", 0.06); },
+  breakPlat: function () { AudioSys.tone(140, 50, 0.18, "square", 0.07); },
+  milestone: function () { [523, 659, 784].forEach(function (f, i) { AudioSys.tone(f, f, 0.14, "triangle", 0.10, i * 0.09); }); },
+  win: function () { [523, 659, 784, 1046].forEach(function (f, i) { AudioSys.tone(f, f, 0.2, "triangle", 0.12, i * 0.12); }); },
+  die: function () { AudioSys.tone(700, 80, 0.7, "sine", 0.12); }
+};
+
+/* ---------- game state ---------- */
+var ROW = 104;               // px per floor
+var GRAV = 1550, MOVE = 275, MAXHP = 12;
+var state = "menu";          // menu | playing | paused | over | records
+var recordsFrom = "menu";
+var camY = 0, menuCam = 0, time = 0;
+var platforms = [], particles = [], floaters = [];
+var player = null;
+var floorNow = 0, maxFloorRun = 0, landed = 0, hp = MAXHP, invuln = 0;
+var won100 = false, deathCause = "", newBest = false, lastMilestone = 0;
+var toastText = "", toastT = 0;
+var clearArm = false;
+var keys = {}, pointers = {};
+var shake = 0;
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+function platType(floor) {
+  var r = Math.random();
+  var spike = floor < 6 ? 0 : Math.min(0.10 + floor * 0.0012, 0.20);
+  var fragile = floor < 4 ? 0 : Math.min(0.08 + floor * 0.001, 0.18);
+  var conv = floor < 3 ? 0 : 0.14;
+  var spring = 0.10;
+  if (r < spike) return "spike";
+  r -= spike;
+  if (r < fragile) return "fragile";
+  r -= fragile;
+  if (r < conv) return Math.random() < 0.5 ? "convL" : "convR";
+  r -= conv;
+  if (r < spring) return "spring";
+  return "normal";
+}
+
+var lastPlatX = W / 2;
+function makePlatform(y, floor, forceNormal) {
+  var w = rand(96, 128);
+  var x = clamp(lastPlatX + rand(-190, 190), 34 + w / 2, W - 34 - w / 2);
+  lastPlatX = x;
+  return {
+    x: x, y: y, w: w, h: 15, floor: floor,
+    type: forceNormal ? "normal" : platType(floor),
+    broken: false, standT: 0, landedOnce: false, wobble: rand(0, 6.28)
+  };
+}
+
+function resetRun() {
+  platforms = []; particles = []; floaters = [];
+  camY = 0; floorNow = 0; maxFloorRun = 0; landed = 0;
+  hp = MAXHP; invuln = 0; won100 = false; newBest = false;
+  lastMilestone = 0; deathCause = ""; shake = 0;
+  lastPlatX = W / 2;
+  var start = makePlatform(560, 0, true);
+  start.x = W / 2; start.w = 150; lastPlatX = W / 2;
+  platforms.push(start);
+  for (var i = 1; i <= 14; i++) platforms.push(makePlatform(560 + i * ROW, i, i < 3));
+  player = {
+    x: W / 2, y: 560 - 46, w: 30, h: 46, vx: 0, vy: 0,
+    face: 1, grounded: start, runPhase: 0, squash: 0, dead: false
+  };
+}
+
+function scrollSpeed() { return Math.min(56 + maxFloorRun * 1.55, 196); }
+function scoreNow() { return maxFloorRun * 100 + landed * 10; }
+
+function rankTitle(f) {
+  if (f >= 100) return "真男人 · 百层征服者";
+  if (f >= 80) return "硬汉";
+  if (f >= 60) return "猛男";
+  if (f >= 40) return "好汉";
+  if (f >= 25) return "爷们儿";
+  if (f >= 12) return "小伙子";
+  return "热身中";
+}
+
+function burst(x, y, color, n, spd) {
+  for (var i = 0; i < n; i++) {
+    var a = rand(0, 6.283), s = rand(spd * 0.3, spd);
+    particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 40, life: rand(0.35, 0.8), t: 0, color: color, r: rand(2, 4.5) });
+  }
+}
+function floater(x, y, text, color) {
+  floaters.push({ x: x, y: y, text: text, color: color, t: 0 });
+}
+function toast(msg) { toastText = msg; toastT = 1.6; }
+
+function hurt(dmg, cause) {
+  if (invuln > 0 || state !== "playing") return;
+  hp -= dmg; invuln = 1.0; shake = 7;
+  AudioSys.hurt();
+  burst(player.x, player.y + 20, "#ff5a5a", 12, 170);
+  floater(player.x, player.y - 14, "-" + dmg, "#ff7a7a");
+  if (hp <= 0) { hp = 0; endRun(cause); }
+}
+
+function endRun(cause) {
+  if (state !== "playing") return;
+  deathCause = cause;
+  state = "over";
+  AudioSys.die();
+  var sc = scoreNow();
+  newBest = maxFloorRun > Store.data.bestFloor;
+  if (newBest) Store.data.bestFloor = maxFloorRun;
+  if (sc > Store.data.bestScore) Store.data.bestScore = sc;
+  Store.data.games += 1;
+  if (won100) Store.data.wins += 1;
+  var d = new Date();
+  var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+  Store.data.recent.unshift({
+    date: (d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()),
+    floor: maxFloorRun, score: sc, cause: cause, win: won100
+  });
+  Store.data.recent = Store.data.recent.slice(0, 20);
+  Store.save();
+}
+
+/* ---------- update ---------- */
+function update(dt) {
+  time += dt;
+  if (toastT > 0) toastT -= dt;
+  particles = particles.filter(function (p) {
+    p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 520 * dt;
+    return p.t < p.life;
+  });
+  floaters = floaters.filter(function (f) { f.t += dt; f.y -= 42 * dt; return f.t < 0.95; });
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+
+  if (state === "menu" || state === "records" || state === "over") { menuCam += dt * 26; return; }
+  if (state !== "playing") return;
+
+  if (invuln > 0) invuln -= dt;
+  camY += scrollSpeed() * dt;
+
+  // generate / cull platforms
+  var last = platforms[platforms.length - 1];
+  while (last.y < camY + H + ROW * 3) {
+    var np = makePlatform(last.y + ROW, last.floor + 1, false);
+    platforms.push(np); last = np;
+  }
+  platforms = platforms.filter(function (p) { return p.y > camY - 90 && !p.gone; });
+
+  // input
+  var dir = 0;
+  if (keys.left) dir -= 1;
+  if (keys.right) dir += 1;
+  for (var id in pointers) dir += pointers[id];
+  dir = clamp(dir, -1, 1);
+  player.vx = dir * MOVE;
+  if (dir !== 0) { player.face = dir; player.runPhase += dt * 13; }
+  player.x = clamp(player.x + player.vx * dt, 44, W - 44);
+
+  var prevFeet = player.y + player.h;
+  player.vy = Math.min(player.vy + GRAV * dt, 980);
+  player.y += player.vy * dt;
+  if (player.squash > 0) player.squash = Math.max(0, player.squash - dt * 5);
+
+  var wasGrounded = player.grounded;
+  player.grounded = null;
+  if (player.vy >= 0) {
+    for (var i = 0; i < platforms.length; i++) {
+      var p = platforms[i];
+      if (p.broken) continue;
+      var feet = player.y + player.h;
+      if (prevFeet <= p.y + 6 && feet >= p.y &&
+          player.x + player.w / 2 - 4 > p.x - p.w / 2 &&
+          player.x - player.w / 2 + 4 < p.x + p.w / 2) {
+        landOn(p);
+        break;
+      }
+    }
+  }
+  if (player.grounded) {
+    var g = player.grounded;
+    player.y = g.y - player.h;
+    if (g.type === "convL") player.x = clamp(player.x - 118 * dt, 44, W - 44);
+    if (g.type === "convR") player.x = clamp(player.x + 118 * dt, 44, W - 44);
+    if (g.type === "fragile") {
+      g.standT += dt;
+      if (g.standT > 0.5) {
+        g.broken = true; player.grounded = null; player.vy = 60;
+        AudioSys.breakPlat();
+        burst(g.x, g.y, "#c98d5a", 14, 150);
+      }
+    }
+    // walked off the edge
+    if (player.grounded && (player.x + player.w / 2 - 4 <= g.x - g.w / 2 || player.x - player.w / 2 + 4 >= g.x + g.w / 2)) {
+      player.grounded = null; player.vy = 40;
+    }
+  }
+
+  floorNow = Math.max(0, Math.floor((player.y + player.h - 560) / ROW));
+  if (floorNow > maxFloorRun) {
+    maxFloorRun = floorNow;
+    var ms = Math.floor(maxFloorRun / 10) * 10;
+    if (ms >= 10 && ms > lastMilestone) {
+      lastMilestone = ms;
+      if (ms === 100 && !won100) {
+        won100 = true;
+        toast("100层达成！真男人！继续冲！");
+        AudioSys.win();
+        burst(player.x, player.y, "#ffd75e", 42, 260);
+      } else {
+        toast("第 " + ms + " 层");
+        AudioSys.milestone();
+      }
+    }
+  }
+
+  // ceiling spikes
+  var screenY = player.y - camY;
+  if (screenY < 46) {
+    hurt(3, "顶到天花板尖刺");
+    if (state === "playing") { player.y = camY + 52; player.vy = Math.max(player.vy, 260); player.grounded = null; }
+  }
+  // fell off bottom
+  if (screenY > H + 30) endRun("坠入深渊");
+}
+
+function landOn(p) {
+  player.y = p.y - player.h;
+  player.squash = 1;
+  if (p.type === "spring") {
+    player.vy = -840; player.grounded = null;
+    AudioSys.spring();
+    burst(p.x, p.y, "#7be495", 10, 140);
+    floater(player.x, player.y - 12, "弹！", "#7be495");
+  } else {
+    player.vy = 0; player.grounded = p;
+    AudioSys.land();
+    burst(player.x, p.y, "rgba(255,255,255,0.8)", 5, 80);
+  }
+  if (!p.landedOnce) {
+    p.landedOnce = true;
+    landed += 1;
+    if (p.type === "spike") {
+      hurt(2, "踩中尖刺板");
+    } else if (p.type === "normal" && hp < MAXHP) {
+      hp = Math.min(MAXHP, hp + 1);
+      AudioSys.heal();
+      floater(player.x, player.y - 12, "+1", "#8be98b");
+    }
+  } else if (p.type === "spike" && invuln <= 0) {
+    hurt(2, "踩中尖刺板");
+  }
+}
+
+/* ---------- drawing ---------- */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.font = (weight || "700") + " " + size + "px 'PingFang SC','Microsoft YaHei',sans-serif";
+  ctx.textAlign = align || "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function drawBackground(cam) {
+  var grad = ctx.createLinearGradient(0, 0, 0, H);
+  var depth = clamp(cam / (ROW * 120), 0, 1);
+  grad.addColorStop(0, depth > 0.5 ? "#1d1430" : "#2b2145");
+  grad.addColorStop(0.55, "#241a3d");
+  grad.addColorStop(1, "#120d22");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // distant rock silhouettes
+  ctx.fillStyle = "rgba(255,255,255,0.035)";
+  for (var i = 0; i < 7; i++) {
+    var ry = ((i * 173 - cam * 0.35) % (H + 220) + H + 220) % (H + 220) - 110;
+    ctx.beginPath();
+    ctx.ellipse(70 + (i * 61) % 320, ry, 90 + (i % 3) * 34, 46, 0, 0, 6.283);
+    ctx.fill();
+  }
+  // dust
+  ctx.fillStyle = "rgba(255,230,180,0.35)";
+  for (var d = 0; d < 26; d++) {
+    var dx = (d * 97.3 + Math.sin(time * 0.6 + d) * 9) % W;
+    var dy = ((d * 61.7 - cam * 0.55 + time * 12) % H + H) % H;
+    ctx.fillRect(dx, dy, 2, 2);
+  }
+  // side walls (brick)
+  drawWall(0, cam); drawWall(W - 30, cam);
+  // depth markers every 10 floors
+  ctx.font = "700 13px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (var f = 10; f <= 200; f += 10) {
+    var my = 560 + f * ROW - cam;
+    if (my < -20 || my > H + 20) continue;
+    ctx.fillStyle = "rgba(255,215,94,0.20)";
+    ctx.fillRect(30, my, W - 60, 1.5);
+    ctx.fillStyle = "rgba(255,215,94,0.75)";
+    ctx.fillText(f + "层", W - 52, my - 12);
+  }
+}
+function drawWall(x, cam) {
+  ctx.fillStyle = "#3a2c52";
+  ctx.fillRect(x, 0, 30, H);
+  var bh = 34, off = -(cam % bh);
+  for (var y = off - bh; y < H + bh; y += bh) {
+    ctx.fillStyle = "rgba(0,0,0,0.28)";
+    ctx.fillRect(x, y, 30, 2.5);
+    var row = Math.round((y + cam) / bh);
+    ctx.fillRect(x + (row % 2 ? 8 : 20), y, 2.5, bh);
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.fillRect(x, y + 2.5, 30, 3);
+  }
+  ctx.fillStyle = "rgba(255,190,90,0.55)";
+  ctx.fillRect(x === 0 ? 28 : x, 0, 2, H);
+}
+
+function drawCeilingSpikes() {
+  ctx.fillStyle = "#241a38";
+  ctx.fillRect(0, 0, W, 16);
+  for (var x = 6; x < W; x += 26) {
+    var g = ctx.createLinearGradient(x, 14, x, 48);
+    g.addColorStop(0, "#cfd6e4"); g.addColorStop(1, "#7d8698");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(x, 14); ctx.lineTo(x + 20, 14); ctx.lineTo(x + 10, 48);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawPlatform(p, cam) {
+  var y = p.y - cam;
+  if (y < -50 || y > H + 50) return;
+  var x = p.x - p.w / 2;
+  ctx.save();
+  if (p.type === "fragile" && p.standT > 0.05 && !p.broken) {
+    ctx.translate(rand(-1.6, 1.6), 0);
+  }
+  var colors = {
+    normal: ["#e8a558", "#b96f2e"], spring: ["#58c96e", "#2e8f47"],
+    convL: ["#f2c94c", "#c99a1d"], convR: ["#f2c94c", "#c99a1d"],
+    fragile: ["#c98d5a", "#8f5c33"], spike: ["#9aa3b5", "#626b7d"]
+  };
+  var c = colors[p.type];
+  var g = ctx.createLinearGradient(0, y, 0, y + p.h + 8);
+  g.addColorStop(0, c[0]); g.addColorStop(1, c[1]);
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  rr(x + 2, y + 5, p.w, p.h, 6); ctx.fill();
+  ctx.fillStyle = g;
+  rr(x, y, p.w, p.h, 6); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.35)";
+  rr(x + 3, y + 2, p.w - 6, 4, 2); ctx.fill();
+
+  if (p.type === "spring") {
+    ctx.strokeStyle = "#eaffef"; ctx.lineWidth = 3; ctx.beginPath();
+    for (var i = 0; i <= 4; i++) {
+      var sx = p.x - 22 + i * 11, sy = y - 3 - (i % 2 ? 7 : 0);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    }
+    ctx.stroke();
+  } else if (p.type === "convL" || p.type === "convR") {
+    var dirS = p.type === "convL" ? -1 : 1;
+    ctx.fillStyle = "rgba(90,60,0,0.75)";
+    for (var k = 0; k < 3; k++) {
+      var ax = p.x - 30 + k * 30 + ((time * 46 * dirS) % 30);
+      if (ax < x + 12 || ax > x + p.w - 12) continue;
+      ctx.beginPath();
+      ctx.moveTo(ax + 8 * dirS, y + 7.5);
+      ctx.lineTo(ax - 5 * dirS, y + 2.5);
+      ctx.lineTo(ax - 5 * dirS, y + 12.5);
+      ctx.closePath(); ctx.fill();
+    }
+  } else if (p.type === "fragile") {
+    ctx.strokeStyle = "rgba(70,40,15,0.8)"; ctx.lineWidth = 1.8; ctx.beginPath();
+    ctx.moveTo(p.x - 26, y + 2); ctx.lineTo(p.x - 12, y + 8); ctx.lineTo(p.x - 20, y + 14);
+    ctx.moveTo(p.x + 8, y + 1); ctx.lineTo(p.x + 18, y + 8); ctx.lineTo(p.x + 10, y + 14);
+    ctx.moveTo(p.x - 12, y + 8); ctx.lineTo(p.x + 18, y + 8);
+    ctx.stroke();
+  } else if (p.type === "spike") {
+    for (var sx2 = x + 7; sx2 < x + p.w - 8; sx2 += 17) {
+      var sg = ctx.createLinearGradient(sx2, y - 15, sx2, y);
+      sg.addColorStop(0, "#f2f5fa"); sg.addColorStop(1, "#8b95a8");
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.moveTo(sx2, y + 1); ctx.lineTo(sx2 + 13, y + 1); ctx.lineTo(sx2 + 6.5, y - 15);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawPlayer(cam) {
+  if (!player) return;
+  var x = player.x, y = player.y - cam;
+  var blink = invuln > 0 && Math.floor(time * 14) % 2 === 0;
+  ctx.save();
+  ctx.translate(x, y + player.h);
+  var sq = player.squash * 0.16;
+  ctx.scale(player.face * (1 + sq), 1 - sq);
+  if (blink) ctx.globalAlpha = 0.35;
+  var air = !player.grounded;
+  var legSwing = air ? 0.5 : Math.sin(player.runPhase) * (Math.abs(player.vx) > 10 ? 0.75 : 0.08);
+  // legs
+  ctx.strokeStyle = "#2b4c9b"; ctx.lineWidth = 8; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(0, -18); ctx.lineTo(Math.sin(legSwing) * 11, -2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -18); ctx.lineTo(Math.sin(-legSwing) * 11, -2); ctx.stroke();
+  // shoes
+  ctx.fillStyle = "#e8452c";
+  ctx.beginPath(); ctx.ellipse(Math.sin(legSwing) * 11 + 3, -2, 7, 4, 0, 0, 6.283); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(Math.sin(-legSwing) * 11 + 3, -2, 7, 4, 0, 0, 6.283); ctx.fill();
+  // body (overalls + shirt)
+  ctx.fillStyle = "#f4b942";
+  rr(-12, -38, 24, 16, 6); ctx.fill();
+  ctx.fillStyle = "#2b4c9b";
+  rr(-12, -28, 24, 13, 5); ctx.fill();
+  ctx.fillStyle = "#ffd75e";
+  ctx.beginPath(); ctx.arc(-6, -25, 2.2, 0, 6.283); ctx.arc(6, -25, 2.2, 0, 6.283); ctx.fill();
+  // arms
+  ctx.strokeStyle = "#f2b183"; ctx.lineWidth = 7;
+  var armSwing = air ? -2.4 : Math.sin(-legSwing) * 0.8;
+  ctx.beginPath(); ctx.moveTo(6, -34); ctx.lineTo(6 + Math.sin(armSwing) * 13, -34 + Math.cos(armSwing) * 13); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-6, -34); ctx.lineTo(-6 + Math.sin(-armSwing) * 13, -34 + Math.cos(-armSwing) * 13); ctx.stroke();
+  // head
+  ctx.fillStyle = "#f7c79b";
+  ctx.beginPath(); ctx.arc(1, -47, 12.5, 0, 6.283); ctx.fill();
+  // cap
+  ctx.fillStyle = "#e8452c";
+  ctx.beginPath(); ctx.arc(1, -50, 12.5, Math.PI, 0); ctx.fill();
+  rr(6, -52, 15, 5, 2.5); ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(1, -55, 5, 0, 6.283); ctx.fill();
+  text("男", 1, -55, 7.5, "#e8452c");
+  // face
+  ctx.fillStyle = "#33241a";
+  ctx.beginPath(); ctx.arc(7, -46, 1.9, 0, 6.283); ctx.fill();
+  ctx.strokeStyle = "#33241a"; ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  if (air && player.vy > 500) ctx.arc(8, -40, 3, 0, 6.283);
+  else ctx.arc(6, -42, 4.5, 0.15 * Math.PI, 0.75 * Math.PI);
+  ctx.stroke();
+  // moustache
+  ctx.strokeStyle = "#5a3a22"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(3, -41); ctx.quadraticCurveTo(8, -39, 13, -41); ctx.stroke();
+  ctx.restore();
+}
+
+var buttons = [];
+function button(id, x, y, w, h, label, fill, labelColor, size) {
+  buttons.push({ id: id, x: x, y: y, w: w, h: h });
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  rr(x, y + 4, w, h, h / 2); ctx.fill();
+  ctx.fillStyle = fill;
+  rr(x, y, w, h, h / 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.28)";
+  rr(x + 6, y + 4, w - 12, h * 0.38, h / 4); ctx.fill();
+  text(label, x + w / 2, y + h / 2 + 1, size || 21, labelColor || "#fff");
+}
+function pill(x, y, w, h) {
+  ctx.fillStyle = "rgba(18,12,34,0.62)";
+  rr(x, y, w, h, h / 2); ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.lineWidth = 1;
+  rr(x, y, w, h, h / 2); ctx.stroke();
+}
+
+function drawHUD() {
+  // HP bar
+  pill(40, 56, 132, 30);
+  text("♥", 58, 72, 17, hp <= 3 ? "#ff5a5a" : "#ff8a8a");
+  ctx.fillStyle = "rgba(255,255,255,0.18)";
+  rr(72, 66, 88, 11, 5.5); ctx.fill();
+  ctx.fillStyle = hp <= 3 ? "#ff5a5a" : "#7be495";
+  if (hp > 0) { rr(72, 66, 88 * hp / MAXHP, 11, 5.5); ctx.fill(); }
+  // floor
+  pill(180, 52, 92, 38);
+  text(maxFloorRun + " 层", 226, 72, 22, "#ffd75e");
+  // best
+  pill(280, 56, 78, 30);
+  text("最佳 " + Store.data.bestFloor, 319, 72, 14, "#cfc6ea");
+  // pause + sound
+  buttons.push({ id: "pause", x: 364, y: 54, w: 34, h: 34 });
+  buttons.push({ id: "sound", x: 404, y: 54, w: 34, h: 34 });
+  [364, 404].forEach(function (bx) {
+    ctx.fillStyle = "rgba(18,12,34,0.62)";
+    ctx.beginPath(); ctx.arc(bx + 17, 71, 17, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.stroke();
+  });
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(376, 63, 4.5, 16); ctx.fillRect(384, 63, 4.5, 16);
+  text(AudioSys.muted ? "✕" : "♪", 421, 72, 17, "#fff");
+  // touch arrows
+  if (state === "playing") {
+    [[64, "◀", keys.left || hasPointer(-1)], [W - 64, "▶", keys.right || hasPointer(1)]].forEach(function (a) {
+      ctx.fillStyle = a[2] ? "rgba(255,215,94,0.5)" : "rgba(18,12,34,0.4)";
+      ctx.beginPath(); ctx.arc(a[0], H - 66, 34, 0, 6.283); ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.stroke();
+      text(a[1], a[0], H - 65, 26, "#fff");
+    });
+  }
+  if (toastT > 0) {
+    ctx.globalAlpha = clamp(toastT, 0, 1);
+    text(toastText, W / 2, 140, 30, "#ffd75e");
+    ctx.globalAlpha = 1;
+  }
+}
+function hasPointer(side) {
+  for (var id in pointers) if (pointers[id] === side) return true;
+  return false;
+}
+
+function drawMenu() {
+  drawBackground(menuCam);
+  drawCeilingSpikes();
+  // demo platforms
+  var demo = [
+    { x: 120, y: 640, w: 110, h: 15, type: "normal", standT: 0 },
+    { x: 300, y: 730, w: 110, h: 15, type: "spring", standT: 0 }
+  ];
+  demo.forEach(function (p) { drawPlatform(p, 0); });
+  if (!player) resetRun();
+  var saveP = player;
+  player = { x: 120, y: 640 - 46 + Math.sin(time * 2.2) * 3, w: 30, h: 46, vx: 0, vy: 0, face: 1, grounded: demo[0], runPhase: time * 4, squash: 0 };
+  drawPlayer(0);
+  player = saveP;
+
+  text("是男人", W / 2, 150, 58, "#ffffff");
+  text("就下100层", W / 2, 218, 58, "#ffd75e");
+  text("踩着平台往下掉 · 别顶尖刺 · 别掉出画面", W / 2, 268, 16, "#cfc6ea", "center", "400");
+  if (Store.data.bestFloor > 0) {
+    pill(W / 2 - 118, 292, 236, 34);
+    text("最佳 " + Store.data.bestFloor + " 层 · " + rankTitle(Store.data.bestFloor), W / 2, 310, 16, "#ffd75e");
+  }
+  button("start", W / 2 - 110, 356, 220, 60, "开始下坠", "#e8452c", "#fff", 25);
+  button("records", W / 2 - 110, 432, 220, 50, "战绩记录", "rgba(70,54,110,0.95)", "#fff", 20);
+  // legend
+  var legend = [
+    ["normal", "普通板 回血"], ["spring", "弹簧 弹起"], ["convR", "传送带 推着走"],
+    ["fragile", "易碎板 快跑"], ["spike", "尖刺板 扣血"]
+  ];
+  legend.forEach(function (L, i) {
+    var lx = 66 + (i % 3) * 128, ly = 516 + Math.floor(i / 3) * 52;
+    drawPlatform({ x: lx + 26, y: ly, w: 52, h: 12, type: L[0], standT: 0 }, 0);
+    text(L[1], lx + 26, ly + 26, 13, "#cfc6ea", "center", "400");
+  });
+  text("按住屏幕左 / 右半边移动 · 键盘 ← → 也行", W / 2, 640, 14.5, "#9d92c4", "center", "400");
+}
+
+function drawOver() {
+  drawBackground(camY);
+  platforms.forEach(function (p) { drawPlatform(p, camY); });
+  drawCeilingSpikes();
+  ctx.fillStyle = "rgba(10,6,22,0.66)";
+  ctx.fillRect(0, 0, W, H);
+  var cx = W / 2;
+  ctx.fillStyle = "#2b2145";
+  rr(52, 168, W - 104, 430, 22); ctx.fill();
+  ctx.strokeStyle = "rgba(255,215,94,0.4)"; ctx.lineWidth = 1.5;
+  rr(52, 168, W - 104, 430, 22); ctx.stroke();
+  text(won100 ? "100层达成！" : "下坠结束", cx, 216, 34, won100 ? "#ffd75e" : "#fff");
+  text(deathCause, cx, 252, 15, "#9d92c4", "center", "400");
+  text(maxFloorRun + "", cx, 322, 76, "#ffd75e");
+  text("层", cx + 74, 340, 24, "#ffd75e");
+  text(rankTitle(maxFloorRun), cx, 378, 21, "#fff");
+  if (newBest && maxFloorRun > 0) {
+    ctx.fillStyle = "#e8452c";
+    rr(cx - 52, 398, 104, 28, 14); ctx.fill();
+    text("新纪录！", cx, 413, 16, "#fff");
+  }
+  text("得分 " + scoreNow() + " · 最佳 " + Store.data.bestFloor + " 层", cx, 452, 16, "#cfc6ea", "center", "400");
+  button("again", cx - 104, 482, 208, 54, "再来一局", "#e8452c", "#fff", 22);
+  button("records", cx - 104, 548, 100, 42, "记录", "rgba(70,54,110,0.95)", "#fff", 17);
+  button("menu", cx + 4, 548, 100, 42, "主页", "rgba(70,54,110,0.95)", "#fff", 17);
+}
+
+function drawRecords() {
+  drawBackground(menuCam);
+  drawCeilingSpikes();
+  ctx.fillStyle = "rgba(10,6,22,0.72)";
+  ctx.fillRect(0, 0, W, H);
+  var cx = W / 2;
+  ctx.fillStyle = "#2b2145";
+  rr(40, 96, W - 80, 612, 22); ctx.fill();
+  ctx.strokeStyle = "rgba(255,215,94,0.4)"; ctx.lineWidth = 1.5;
+  rr(40, 96, W - 80, 612, 22); ctx.stroke();
+  text("战绩记录", cx, 136, 28, "#fff");
+  text("最佳 " + Store.data.bestFloor + " 层 · 最高分 " + Store.data.bestScore +
+       " · 共 " + Store.data.games + " 局 · 达成100层 " + Store.data.wins + " 次",
+       cx, 172, 14.5, "#ffd75e", "center", "400");
+  var rows = Store.data.recent.slice(0, 10);
+  if (!rows.length) {
+    text("还没有记录，先来一局", cx, 300, 17, "#9d92c4", "center", "400");
+  }
+  rows.forEach(function (r, i) {
+    var y = 214 + i * 40;
+    if (i % 2 === 0) { ctx.fillStyle = "rgba(255,255,255,0.05)"; rr(58, y - 17, W - 116, 36, 9); ctx.fill(); }
+    text(r.date, 74, y + 1, 14, "#9d92c4", "left", "400");
+    text(r.floor + " 层", 196, y + 1, 17, r.win ? "#ffd75e" : "#fff", "left");
+    text(r.score + " 分", 268, y + 1, 14, "#cfc6ea", "left", "400");
+    text(r.win ? "百层达成" : r.cause, W - 66, y + 1, 13, "#9d92c4", "right", "400");
+  });
+  button("back", cx - 104, 622, 128, 46, "返回", "#e8452c", "#fff", 19);
+  button("clear", cx + 36, 622, 92, 46, clearArm ? "确认清空" : "清空", "rgba(70,54,110,0.95)", clearArm ? "#ff8a8a" : "#fff", 15);
+}
+
+function drawPaused() {
+  ctx.fillStyle = "rgba(10,6,22,0.6)";
+  ctx.fillRect(0, 0, W, H);
+  text("已暂停", W / 2, 320, 36, "#fff");
+  button("resume", W / 2 - 100, 366, 200, 54, "继续下坠", "#e8452c", "#fff", 22);
+  button("quit", W / 2 - 100, 436, 200, 48, "回到主页", "rgba(70,54,110,0.95)", "#fff", 19);
+}
+
+function draw() {
+  var scale = canvas.width / W;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  buttons = [];
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  if (state === "menu") {
+    drawMenu();
+  } else if (state === "records") {
+    drawRecords();
+  } else if (state === "over") {
+    drawOver();
+  } else {
+    drawBackground(camY);
+    platforms.forEach(function (p) { drawPlatform(p, camY); });
+    drawPlayer(camY);
+    drawCeilingSpikes();
+    drawHUD();
+    if (state === "paused") drawPaused();
+  }
+  particles.forEach(function (p) {
+    ctx.globalAlpha = 1 - p.t / p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y - (state === "playing" || state === "paused" ? camY : 0), p.r, 0, 6.283); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+  floaters.forEach(function (f) {
+    ctx.globalAlpha = 1 - f.t / 0.95;
+    text(f.text, f.x, f.y - camY, 19, f.color);
+  });
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+/* ---------- input ---------- */
+function toGame(e) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+function hitButton(p) {
+  for (var i = buttons.length - 1; i >= 0; i--) {
+    var b = buttons[i];
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) return b.id;
+  }
+  return null;
+}
+function press(id) {
+  AudioSys.ensure();
+  if (id === "start" || id === "again") { resetRun(); state = "playing"; }
+  else if (id === "records") { recordsFrom = state; clearArm = false; state = "records"; }
+  else if (id === "back") { state = recordsFrom === "over" ? "over" : "menu"; }
+  else if (id === "menu" || id === "quit") { state = "menu"; }
+  else if (id === "pause") { if (state === "playing") state = "paused"; }
+  else if (id === "resume") { state = "playing"; }
+  else if (id === "sound") { AudioSys.muted = !AudioSys.muted; }
+  else if (id === "clear") {
+    if (!clearArm) { clearArm = true; }
+    else {
+      clearArm = false;
+      Store.data = { bestFloor: 0, bestScore: 0, games: 0, wins: 0, recent: [] };
+      Store.save();
+    }
+  }
+}
+canvas.addEventListener("pointerdown", function (e) {
+  e.preventDefault();
+  AudioSys.ensure();
+  var p = toGame(e);
+  var id = hitButton(p);
+  if (id) { press(id); return; }
+  if (state === "playing") pointers[e.pointerId] = p.x < W / 2 ? -1 : 1;
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (pointers[e.pointerId] !== undefined) {
+    var p = toGame(e);
+    pointers[e.pointerId] = p.x < W / 2 ? -1 : 1;
+  }
+});
+function releasePointer(e) { delete pointers[e.pointerId]; }
+canvas.addEventListener("pointerup", releasePointer);
+canvas.addEventListener("pointercancel", releasePointer);
+canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = true;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = true;
+  if (e.key === " " || e.key === "Enter") {
+    if (state === "menu" || state === "over") press("start");
+    e.preventDefault();
+  }
+  if (e.key === "p" || e.key === "P" || e.key === "Escape") {
+    if (state === "playing") state = "paused";
+    else if (state === "paused") state = "playing";
+  }
+  if (e.key === "m" || e.key === "M") AudioSys.muted = !AudioSys.muted;
+});
+window.addEventListener("keyup", function (e) {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+});
+document.addEventListener("visibilitychange", function () {
+  if (document.hidden && state === "playing") state = "paused";
+});
+
+/* ---------- main loop ---------- */
+fitCanvas();
+resetRun();
+var lastT = performance.now();
+function frame(now) {
+  var dt = Math.min((now - lastT) / 1000, 0.05);
+  lastT = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* test hooks */
+window.__down100 = {
+  get state() { return state; },
+  get floor() { return maxFloorRun; },
+  get hp() { return hp; },
+  start: function () { press("start"); },
+  step: function (dt) { update(dt || 1 / 60); },
+  setPlayer: function (x, y, vy) { player.x = x; player.y = y; player.vy = vy || 0; },
+  get player() { return player; },
+  get platforms() { return platforms; },
+  get store() { return Store.data; },
+  press: press
+};
+</script>
+</body>
+</html>
