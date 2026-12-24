@@ -1,5 +1,7 @@
 # Down 100 Floors
 
+**▶ Play online: https://grayson6865-dotcom.github.io/down-100-floors/**
+
 An H5 canvas arcade game: keep dropping down through the floors without getting crushed at the top or falling into the spikes below.
 
 ## How to play
